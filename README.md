@@ -233,7 +233,7 @@ Reading into `serde_json::Value` gives almost no speed-up even with SIMD (188 ms
 - 鍵交換は mlkem768x25519-sha256(ポスト量子ハイブリッド、OpenSSH 10.0 以降の既定)を最優先、だめなら curve25519-sha256(strict KEX、Terrapin 対策)。
 - ホスト鍵の TOFU(`known_hosts.rs`)と、指紋の形式(「SHA256:」なし)は従来どおり。既存の記録はそのまま使える。
 - 鍵生成は rstd-ssh の `PrivateKey::generate_ed25519`(OS 乱数)、保存は openssh-key-v1(暗号化なし、OS のセキュアストレージへ)。ssh-keygen -y で読めることを確認。
-- 実測: 実 VPS(OpenSSH 9.9p1)へアップロード→`exec_after_upload` で内容・標準エラー・終了コード 3 を受け取る試験(`--ignored`、`WEBEDITOR_TEST_SSH_*`)が成功。`cargo test` 19件成功。
+- 実測: 実 VPS(OpenSSH 9.9p1)へアップロード→`exec_after_upload` で内容・標準エラー・終了コード 3 を受け取る試験(`--ignored`、`WEBEDITOR_TEST_SSH_*`)が成功。`cargo test` 18件成功(ほかに実サーバー試験1件)。
 - 未確認: Tauri アプリ・VS Code 拡張からの実操作、iOS/Android 実機。`append_authorized_key` は実サーバーで未試験(同じ SFTP read/write を使う)。
 - 調査と採否は RStd の PORTING.md に記録。
 
@@ -241,6 +241,6 @@ Reading into `serde_json::Value` gives almost no speed-up even with SIMD (188 ms
 - Key exchange prefers mlkem768x25519-sha256 (post-quantum hybrid, OpenSSH 10.0+ default), falling back to curve25519-sha256 (strict KEX against Terrapin).
 - Host-key TOFU (`known_hosts.rs`) and the fingerprint format (no "SHA256:" prefix) are unchanged, so existing records keep working.
 - Keys are generated with rstd-ssh `PrivateKey::generate_ed25519` (OS randomness) and stored as unencrypted openssh-key-v1 in the OS secure storage; ssh-keygen -y reads them.
-- Measured: upload to the real VPS (OpenSSH 9.9p1), then `exec_after_upload` returning the content, stderr and exit status 3 (`--ignored`, `WEBEDITOR_TEST_SSH_*`). `cargo test`: 19 pass.
+- Measured: upload to the real VPS (OpenSSH 9.9p1), then `exec_after_upload` returning the content, stderr and exit status 3 (`--ignored`, `WEBEDITOR_TEST_SSH_*`). `cargo test`: 18 pass (plus the 1 real-server test).
 - Unverified: real use from the Tauri app and VS Code extension, iOS/Android devices. `append_authorized_key` was not run against a real server (it uses the same SFTP read/write).
 - Research and adopt/reject notes are in RStd's PORTING.md.
