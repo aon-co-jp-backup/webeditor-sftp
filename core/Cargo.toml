@@ -17,10 +17,8 @@ serde_json = "1"
 sonic-rs = "0.3"
 
 # SFTP鍵管理: 鍵ペア生成・OSセキュアストレージ・SFTP接続
-russh = { version = "0.65", default-features = false, features = ["ring", "rsa"] }
-# 鍵生成の乱数(russh 0.63のssh-keyが要求するrand 0.10系)
-rand_ssh = { package = "rand", version = "0.10" }
-russh-sftp = "2"
+# 2026-12-11: russh/russh-sftp から依存なしの rstd-ssh(aon-co-jp/RStd)へ置き換え。
+rstd-ssh = { git = "https://github.com/aon-co-jp/RStd" }
 rand = "0.8"
 base64 = "0.22"
 thiserror = "2"

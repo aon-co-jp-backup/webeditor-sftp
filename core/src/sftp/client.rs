@@ -1,13 +1,15 @@
-//! SFTP接続・アップロード(russh + russh-sftpによる非同期実装)。
+//! SFTP接続・アップロード。2026-12-11、`russh`+`russh-sftp`から依存なしの
+//! 同期実装`rstd-ssh`(aon-co-jp/RStd)へ置き換えた。公開関数は従来どおり
+//! `async`で、中のブロッキング処理は`spawn_blocking`で実行する。
 //!
 //! ホスト鍵検証はTOFU(`known_hosts.rs`)で行う。初回接続はフィンガー
 //! プリントを記録して許可、以後は記録済み値との一致を必須とする。
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use russh::client::{self, Handle};
-use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
-use russh_sftp::client::SftpSession;
+use rstd_ssh::client::{self, ChannelMsg, Handle};
+use rstd_ssh::sftp::SftpSession;
+use rstd_ssh::{PrivateKey, PublicKey};
 
 use super::known_hosts::{self, TrustOutcome};
 use super::SftpError;
@@ -15,24 +17,15 @@ use super::SftpError;
 struct TofuHostKeyVerifier {
     host: String,
     port: u16,
-    /// `check_server_key`はHandlerトレイトの制約上フィンガープリントの
-    /// 照合結果を戻り値(bool)でしか返せないため、詳細(初回信頼か既知か)
-    /// を呼び出し元へ伝えるためにここへ書き込む。
-    outcome: Arc<Mutex<Option<TrustOutcome>>>,
-    /// ホスト鍵を拒否した理由(記録済みと今回のフィンガープリント等)。russhは
-    /// 拒否時に「Unknown server key」としか返さないため、詳細を呼び出し元へ伝える。
-    rejection: Arc<Mutex<Option<String>>>,
+    outcome: Arc<std::sync::Mutex<Option<TrustOutcome>>>,
+    /// ホスト鍵を拒否した理由(記録済みと今回のフィンガープリント等)。
+    rejection: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl client::Handler for TofuHostKeyVerifier {
-    type Error = russh::Error;
-
-    async fn check_server_key(&mut self, server_public_key: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
-        let PublicKeyOrCertificate::PublicKey { key, .. } = server_public_key else {
-            return Ok(false);
-        };
+    fn check_server_key(&mut self, key: &PublicKey) -> rstd_ssh::Result<bool> {
         // 既存のknown_hostsとの互換のため、旧版と同じ「SHA256:」接頭辞なしの形式で照合する。
-        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+        let fingerprint = key.fingerprint();
         let fingerprint = fingerprint.strip_prefix("SHA256:").unwrap_or(&fingerprint).to_string();
         match known_hosts::verify_or_trust(&self.host, self.port, &fingerprint) {
             Ok(outcome) => {
@@ -40,7 +33,6 @@ impl client::Handler for TofuHostKeyVerifier {
                 Ok(true)
             }
             Err(e) => {
-                // 不一致(なりすましの疑い)。接続を拒否し、理由を保存する。
                 *self.rejection.lock().unwrap() = Some(e.to_string());
                 Ok(false)
             }
@@ -62,51 +54,58 @@ pub struct ExecOutput {
     pub stderr: String,
 }
 
-async fn connect_and_authenticate(
+fn conn_err(e: impl std::fmt::Display) -> SftpError {
+    SftpError::Connection(e.to_string())
+}
+
+fn sftp_err(e: impl std::fmt::Display) -> SftpError {
+    SftpError::Sftp(e.to_string())
+}
+
+fn connect_and_authenticate(
     host: &str,
     port: u16,
     username: &str,
-    key_pair: PrivateKey,
-) -> Result<(Handle<TofuHostKeyVerifier>, TrustOutcome), SftpError> {
-    let outcome_slot: Arc<Mutex<Option<TrustOutcome>>> = Arc::new(Mutex::new(None));
-    let rejection_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    key_pair: &PrivateKey,
+) -> Result<(Handle, TrustOutcome), SftpError> {
+    let outcome_slot = Arc::new(std::sync::Mutex::new(None));
+    let rejection_slot = Arc::new(std::sync::Mutex::new(None));
     let handler = TofuHostKeyVerifier {
         host: host.to_string(),
         port,
         outcome: outcome_slot.clone(),
         rejection: rejection_slot.clone(),
     };
-
     let config = Arc::new(client::Config::default());
-    let session = client::connect(config, (host, port), handler)
-        .await
-        .map_err(|e| {
-            // TOFU検証で拒否された場合は、その詳細な理由(記録済み/今回の
-            // フィンガープリントと対処法)をそのまま返す。
-            if let Some(reason) = rejection_slot.lock().unwrap().take() {
-                return SftpError::Connection(reason);
-            }
-            SftpError::Connection(format!("接続に失敗しました({e})"))
-        })?;
-
+    let mut session = client::connect(config, (host, port), handler).map_err(|e| {
+        if let Some(reason) = rejection_slot.lock().unwrap().take() {
+            return SftpError::Connection(reason);
+        }
+        SftpError::Connection(format!("接続に失敗しました({e})"))
+    })?;
     let outcome = outcome_slot
         .lock()
         .unwrap()
+        .take()
         .ok_or_else(|| SftpError::Connection("ホスト鍵検証が実行されませんでした".into()))?;
-
-    let mut session = session;
-    let authenticated = session
-        .authenticate_publickey(username, PrivateKeyWithHashAlg::new(Arc::new(key_pair), Some(HashAlg::Sha512)))
-        .await
-        .map_err(|e| SftpError::Connection(e.to_string()))?
-        .success();
-    if !authenticated {
+    if !session.authenticate_publickey(username, key_pair).map_err(conn_err)? {
         return Err(SftpError::Connection(
             "公開鍵認証に失敗しました(サーバー側にauthorized_keysが未登録の可能性)".into(),
         ));
     }
-
     Ok((session, outcome))
+}
+
+fn open_sftp(session: &mut Handle) -> Result<SftpSession<'_>, SftpError> {
+    let mut channel = session.channel_open_session().map_err(conn_err)?;
+    channel.request_subsystem(true, "sftp").map_err(conn_err)?;
+    SftpSession::new(channel).map_err(sftp_err)
+}
+
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, SftpError> + Send + 'static,
+) -> Result<T, SftpError> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| SftpError::Connection(e.to_string()))?
 }
 
 /// 公開鍵認証でSSH接続し、SFTPで1ファイルをアップロードする。
@@ -122,48 +121,24 @@ pub async fn upload_file(
     content: &[u8],
     exec_after_upload: Option<&str>,
 ) -> Result<UploadResult, SftpError> {
-    let (mut session, host_key_trust) =
-        connect_and_authenticate(host, port, username, key_pair).await?;
-
-    let channel = session
-        .channel_open_session()
-        .await
-        .map_err(|e| SftpError::Connection(e.to_string()))?;
-    channel
-        .request_subsystem(true, "sftp")
-        .await
-        .map_err(|e| SftpError::Connection(e.to_string()))?;
-
-    let sftp = SftpSession::new(channel.into_stream())
-        .await
-        .map_err(|e| SftpError::Sftp(e.to_string()))?;
-
-    let mut file = sftp
-        .create(remote_path)
-        .await
-        .map_err(|e| SftpError::Sftp(e.to_string()))?;
-
-    use tokio::io::AsyncWriteExt;
-    file.write_all(content)
-        .await
-        .map_err(|e| SftpError::Sftp(e.to_string()))?;
-    file.shutdown()
-        .await
-        .map_err(|e| SftpError::Sftp(e.to_string()))?;
-
-    sftp.close().await.map_err(|e| SftpError::Sftp(e.to_string()))?;
-
-    let exec_output = match exec_after_upload {
-        Some(cmd) if !cmd.trim().is_empty() => Some(run_command(&mut session, cmd).await?),
-        _ => None,
-    };
-
-    Ok(UploadResult {
-        remote_path: remote_path.to_string(),
-        bytes_written: content.len() as u64,
-        host_key_trust,
-        exec_output,
+    let (host, username, remote_path) = (host.to_string(), username.to_string(), remote_path.to_string());
+    let content = content.to_vec();
+    let cmd = exec_after_upload.map(str::to_string);
+    blocking(move || {
+        let (mut session, host_key_trust) = connect_and_authenticate(&host, port, &username, &key_pair)?;
+        {
+            let mut sftp = open_sftp(&mut session)?;
+            sftp.write(&remote_path, &content).map_err(sftp_err)?;
+            sftp.close().map_err(sftp_err)?;
+        }
+        let exec_output = match cmd.as_deref() {
+            Some(cmd) if !cmd.trim().is_empty() => Some(run_command(&mut session, cmd)?),
+            _ => None,
+        };
+        let _ = session.disconnect(11, "bye", "");
+        Ok(UploadResult { remote_path, bytes_written: content.len() as u64, host_key_trust, exec_output })
     })
+    .await
 }
 
 /// 既存のSFTP接続(公開鍵認証済み)を使って、リモートの
@@ -176,102 +151,92 @@ pub async fn append_authorized_key(
     key_pair: PrivateKey,
     public_key_line: &str,
 ) -> Result<UploadResult, SftpError> {
-    let (session, host_key_trust) =
-        connect_and_authenticate(host, port, username, key_pair).await?;
-
-    let channel = session
-        .channel_open_session()
-        .await
-        .map_err(|e| SftpError::Connection(e.to_string()))?;
-    channel
-        .request_subsystem(true, "sftp")
-        .await
-        .map_err(|e| SftpError::Connection(e.to_string()))?;
-    let sftp = SftpSession::new(channel.into_stream())
-        .await
-        .map_err(|e| SftpError::Sftp(e.to_string()))?;
-
-    let remote_path = ".ssh/authorized_keys";
-    let mut existing = String::new();
-    if let Ok(mut f) = sftp.open(remote_path).await {
-        use tokio::io::AsyncReadExt;
-        let _ = f.read_to_string(&mut existing).await;
-    }
-
-    if existing.lines().any(|l| l.trim() == public_key_line.trim()) {
-        return Ok(UploadResult {
-            remote_path: remote_path.to_string(),
-            bytes_written: 0,
-            host_key_trust,
-            exec_output: Some(ExecOutput {
-                exit_status: Some(0),
-                stdout: "この公開鍵は既にauthorized_keysに登録済みです(重複追記をスキップ)".into(),
-                stderr: String::new(),
-            }),
-        });
-    }
-
-    if !existing.is_empty() && !existing.ends_with('\n') {
-        existing.push('\n');
-    }
-    existing.push_str(public_key_line.trim());
-    existing.push('\n');
-
-    let mut file = sftp
-        .create(remote_path)
-        .await
-        .map_err(|e| SftpError::Sftp(e.to_string()))?;
-    use tokio::io::AsyncWriteExt;
-    file.write_all(existing.as_bytes())
-        .await
-        .map_err(|e| SftpError::Sftp(e.to_string()))?;
-    file.shutdown().await.map_err(|e| SftpError::Sftp(e.to_string()))?;
-    sftp.close().await.map_err(|e| SftpError::Sftp(e.to_string()))?;
-
-    Ok(UploadResult {
-        remote_path: remote_path.to_string(),
-        bytes_written: public_key_line.len() as u64,
-        host_key_trust,
-        exec_output: None,
+    let (host, username, line) = (host.to_string(), username.to_string(), public_key_line.trim().to_string());
+    blocking(move || {
+        let (mut session, host_key_trust) = connect_and_authenticate(&host, port, &username, &key_pair)?;
+        let remote_path = ".ssh/authorized_keys";
+        let result = {
+            let mut sftp = open_sftp(&mut session)?;
+            let mut existing = sftp.read(remote_path).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+            let result = if existing.lines().any(|l| l.trim() == line) {
+                UploadResult {
+                    remote_path: remote_path.to_string(),
+                    bytes_written: 0,
+                    host_key_trust,
+                    exec_output: Some(ExecOutput {
+                        exit_status: Some(0),
+                        stdout: "この公開鍵は既にauthorized_keysに登録済みです(重複追記をスキップ)".into(),
+                        stderr: String::new(),
+                    }),
+                }
+            } else {
+                if !existing.is_empty() && !existing.ends_with('\n') {
+                    existing.push('\n');
+                }
+                existing.push_str(&line);
+                existing.push('\n');
+                sftp.write(remote_path, existing.as_bytes()).map_err(sftp_err)?;
+                UploadResult {
+                    remote_path: remote_path.to_string(),
+                    bytes_written: line.len() as u64,
+                    host_key_trust,
+                    exec_output: None,
+                }
+            };
+            sftp.close().map_err(sftp_err)?;
+            result
+        };
+        let _ = session.disconnect(11, "bye", "");
+        Ok(result)
     })
+    .await
 }
 
-async fn run_command(
-    session: &mut Handle<TofuHostKeyVerifier>,
-    command: &str,
-) -> Result<ExecOutput, SftpError> {
-    use russh::ChannelMsg;
-
-    let mut channel = session
-        .channel_open_session()
-        .await
-        .map_err(|e| SftpError::Connection(e.to_string()))?;
-    channel
-        .exec(true, command)
-        .await
-        .map_err(|e| SftpError::Connection(e.to_string()))?;
-
+fn run_command(session: &mut Handle, command: &str) -> Result<ExecOutput, SftpError> {
+    let mut channel = session.channel_open_session().map_err(conn_err)?;
+    channel.exec(true, command).map_err(conn_err)?;
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let mut exit_status = None;
-
     loop {
-        match channel.wait().await {
+        match channel.wait().map_err(conn_err)? {
             Some(ChannelMsg::Data { data }) => stdout.extend_from_slice(&data),
             Some(ChannelMsg::ExtendedData { data, .. }) => stderr.extend_from_slice(&data),
-            Some(ChannelMsg::ExitStatus { exit_status: status }) => {
-                exit_status = Some(status);
-            }
-            // 終了コード(ExitStatus)はEofの後・Closeの前に届くことが多いため、
-            // Eofでは打ち切らずCloseまで待つ(実sshdでの通し試験で発覚、2026-11-07)。
+            Some(ChannelMsg::ExitStatus { exit_status: status }) => exit_status = Some(status),
+            // 終了コードはEofの後・Closeの前に届くことが多いため、Closeまで待つ。
             Some(ChannelMsg::Close) | None => break,
             _ => {}
         }
     }
-
     Ok(ExecOutput {
         exit_status,
         stdout: String::from_utf8_lossy(&stdout).to_string(),
         stderr: String::from_utf8_lossy(&stderr).to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 実サーバーでの通し(`--ignored`)。WEBEDITOR_TEST_SSH_HOST・_USER・_KEY
+    /// (秘密鍵ファイル)・_DIR(書き込み可能なリモートの作業フォルダ)を設定する。
+    #[tokio::test]
+    #[ignore]
+    async fn upload_and_exec_against_a_real_server() {
+        let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} not set"));
+        let host = var("WEBEDITOR_TEST_SSH_HOST");
+        let user = var("WEBEDITOR_TEST_SSH_USER");
+        let key = PrivateKey::from_openssh(&std::fs::read_to_string(var("WEBEDITOR_TEST_SSH_KEY")).unwrap()).unwrap();
+        let dir = var("WEBEDITOR_TEST_SSH_DIR");
+        let path = format!("{dir}/upload.txt");
+        let r = upload_file(&host, 22, &user, key.clone(), &path, b"hello rstd", Some(&format!("cat {path}; echo err >&2; exit 3")))
+            .await
+            .unwrap();
+        assert_eq!(r.bytes_written, 10);
+        let out = r.exec_output.unwrap();
+        assert_eq!(out.stdout, "hello rstd");
+        assert_eq!(out.stderr.trim(), "err");
+        assert_eq!(out.exit_status, Some(3));
+    }
 }
