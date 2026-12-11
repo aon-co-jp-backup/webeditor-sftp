@@ -20,8 +20,8 @@ sonic-rs = "0.3"
 # 2026-12-11: russh/russh-sftp から依存なしの rstd-ssh(aon-co-jp/RStd)へ置き換え。
 rstd-ssh = { git = "https://github.com/aon-co-jp/RStd" }
 rand = "0.8"
-base64 = "0.22"
-thiserror = "2"
+base64 = { package = "rstd-base64", git = "https://github.com/aon-co-jp/RStd" }  # rstd (0.22)
+thiserror = { package = "rstd-thiserror", git = "https://github.com/aon-co-jp/RStd" }  # rstd (2)
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util"] }
 
 # 端末間の鍵ペアリング用QRコード生成
