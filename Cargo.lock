@@ -3092,17 +3092,17 @@ dependencies = [
 [[package]]
 name = "rstd-base64"
 version = "0.1.0"
-source = "git+https://github.com/aon-co-jp/RStd#bb748fe4cae9a75ca66825cbed4669256011559e"
+source = "git+https://github.com/aon-co-jp/RStd#b19cbce3dfdff34193fb566a51e2e774baffbb55"
 
 [[package]]
 name = "rstd-crypto"
 version = "0.1.0"
-source = "git+https://github.com/aon-co-jp/RStd#bb748fe4cae9a75ca66825cbed4669256011559e"
+source = "git+https://github.com/aon-co-jp/RStd#b19cbce3dfdff34193fb566a51e2e774baffbb55"
 
 [[package]]
 name = "rstd-ssh"
 version = "0.1.0"
-source = "git+https://github.com/aon-co-jp/RStd#bb748fe4cae9a75ca66825cbed4669256011559e"
+source = "git+https://github.com/aon-co-jp/RStd#b19cbce3dfdff34193fb566a51e2e774baffbb55"
 dependencies = [
  "rstd-crypto",
 ]
@@ -3110,7 +3110,7 @@ dependencies = [
 [[package]]
 name = "rstd-thiserror"
 version = "0.1.0"
-source = "git+https://github.com/aon-co-jp/RStd#bb748fe4cae9a75ca66825cbed4669256011559e"
+source = "git+https://github.com/aon-co-jp/RStd#b19cbce3dfdff34193fb566a51e2e774baffbb55"
 
 [[package]]
 name = "rustc-hash"
